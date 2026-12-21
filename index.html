@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><title>Overwatch flight tracker</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;600&display=swap">
+<style>
+:root{--bg:#06121a;--panel:#0b1e29;--line:#1d4254;--ink:#cfe9ef;--dim:#6f97a5;--red:#ff3b3b}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:14px 'Chakra Petch',system-ui,sans-serif}
+body{display:grid;grid-template:auto 1fr/1fr 340px;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+header{grid-column:1/-1;display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:8px 12px;border-bottom:1px solid var(--line)}
+h1{font-size:18px;margin:0 auto 0 0}
+input,button{font:inherit;font-size:16px;background:var(--panel);color:var(--ink);border:1px solid var(--line);padding:6px 10px}
+input{width:150px}button{cursor:pointer}
+#map{min-height:0;background:var(--bg)}
+.leaflet-tile{filter:invert(1) hue-rotate(180deg) saturate(.4) brightness(.8)}
+aside{overflow:auto;border-left:1px solid var(--line);padding:10px}
+.card{background:var(--panel);border:1px solid var(--line);padding:10px;margin-bottom:10px}
+.card.sel{border-color:var(--red)}
+.top{display:flex;justify-content:space-between;align-items:center;font-size:18px;cursor:pointer}
+.dim{color:var(--dim);font-size:12px}
+dl{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:8px 0}
+dd{margin:0;font-size:17px}dt{color:var(--dim);font-size:12px}
+progress{width:100%;height:6px;accent-color:var(--red)}
+.hz{display:block;margin:4px auto;border-radius:50%}
+.plane{filter:drop-shadow(0 0 5px var(--red))}
+@media(max-width:760px){body{grid-template:auto 55% 1fr/100%}aside{border-left:0}}
+</style></head><body>
+<header><h1>Overwatch</h1>
+<input id="cs" placeholder="UAL123" aria-label="Flight number">
+<input id="who" placeholder="Agent name" aria-label="Friend's name">
+<button id="add">Track flight</button><button id="share">Copy share link</button>
+<span id="msg" class="dim" role="status">Enter a flight number to begin.</span></header>
+<div id="map"></div><aside id="list"></aside>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const $=id=>document.getElementById(id), flights=[];
+let sel=null, osOK=false, busy=false;
+const map=L.map('map',{worldCopyJump:true}).setView([34,-100],4);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:18,attribution:'© OpenStreetMap contributors. Data: OpenSky Network, airplanes.live, adsbdb'}).addTo(map);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const get=async u=>{const r=await fetch(u,{signal:AbortSignal.timeout(9000)});if(!r.ok)throw Error(r.status);return r.json()};
+
+// Top-down silhouettes, nose up
+const SHAPES={
+ airliner:'M32 3q4 0 4 9v13l25 15v6L36 38v13l8 6v4l-12-3-12 3v-4l8-6V38L3 46v-6l25-15V12q0-9 4-9z',
+ heavy:'M32 2q5 0 5 10v12l26 17v6L37 39v13l10 7v4l-15-3-15 3v-4l10-7V39L1 47v-6l26-17V12q0-10 5-10zM14 28h5v10h-5zm8-5h5v10h-5zm15 0h5v10h-5zm8 5h5v10h-5z',
+ jet:'M32 3q3 0 3 10v16l23 12v5l-23-6v11h4v5h-4l10 6v3l-13-3-13 3v-3l10-6h-4v-5h4V40L6 46v-5l23-12V13q0-10 3-10z',
+ prop:'M29 8h6l2 14h24v9l-24 3-2 17 9 3v5H20v-5l9-3-2-17-24-3v-9h24zM22 6h20v3H22z',
+ heli:'M29 14q3-5 6 0l3 14-4 12v13h7v4H23v-4h7V40l-4-12zM8 8l3-3 48 45-3 3zM53 5l3 3L8 53l-3-3z'};
+function shapeOf(t='',cat){
+ if(/^(B74|A34|A38|IL96|C17|C5M)/.test(t))return'heavy';
+ if(/^(R22|R44|R66|EC|H1|H6|AS3|B06|B407|B429|S76|S92|A139|UH60)/.test(t)||cat===8||cat==='A7')return'heli';
+ if(/^(C1[2-9]|C20|C21|P28|PA|SR2|DA4|BE[3-9]|PC12|DH8|AT[4-7])/.test(t)||[2,9].includes(cat)||cat==='A1')return'prop';
+ if(/^(CRJ|E13|E14|E45|GL|GLF|C25|C5[256]|C68|C750|CL|LJ|FA|E55|H25)/.test(t)||[3,7].includes(cat)||cat==='A2')return'jet';
+ if(cat===6||cat==='A5')return'heavy';
+ return'airliner';
+}
+const icon=f=>L.divIcon({className:'',iconSize:[38,38],html:`<svg class="plane" width="38" height="38" viewBox="0 0 64 64" style="transform:rotate(${f.d.track||0}deg)"><path fill="#ff3b3b" d="${SHAPES[shapeOf(f.d.type,f.d.cat)]}"/></svg>`});
+
+function km(a,b){const r=Math.PI/180,h=Math.sin((b[0]-a[0])*r/2)**2+Math.cos(a[0]*r)*Math.cos(b[0]*r)*Math.sin((b[1]-a[1])*r/2)**2;return 12742*Math.asin(Math.sqrt(h))}
+
+async function add(code,who=''){
+ code=code.toUpperCase().replace(/[^A-Z0-9]/g,'');
+ if(!code||flights.some(f=>f.code===code))return;
+ const f={code,cs:code,who,d:{},trail:[]};flights.push(f);sel=f;render();
+ try{
+  const r=(await get('https://api.adsbdb.com/v0/callsign/'+code)).response.flightroute;
+  f.cs=r.callsign_icao||code;f.route=r;
+ }catch{
+  const m={UA:'UAL',AA:'AAL',DL:'DAL',WN:'SWA',AS:'ASA',B6:'JBU',BA:'BAW',LH:'DLH',AF:'AFR'}[code.slice(0,2)];
+  if(m&&/^\d+$/.test(code.slice(2)))f.cs=m+code.slice(2);
+ }
+ save();poll();
+}
+
+async function fromLive(f){
+ const a=(await get('https://api.airplanes.live/v2/callsign/'+f.cs)).ac?.[0];
+ if(!a||a.lat==null)return null;
+ const ground=a.alt_baro==='ground';
+ return{hex:a.hex,lat:a.lat,lon:a.lon,alt:ground?0:a.alt_baro??a.alt_geom,ground,gs:a.gs,track:a.track,vr:a.baro_rate??a.geom_rate,
+  roll:a.roll,yaw:a.true_heading??a.mag_heading,type:a.t,cat:a.category,t:Date.now()-(a.seen_pos||0)*1000,src:'airplanes.live'};
+}
+async function fromOpenSky(f){
+ const hex=f.d.hex;
+ const j=await get('os/states/all?extended=1'+(hex?'&icao24='+hex:''));
+ const s=j.states?.find(s=>(s[1]||'').trim()===f.cs);
+ if(!s||s[5]==null)return null;
+ if(!f.dep)get('os/tracks/all?time=0&icao24='+s[0]).then(t=>f.dep=t.startTime*1000).catch(()=>{});
+ const ft=m=>m==null?undefined:m*3.28084;
+ return{hex:s[0],lat:s[6],lon:s[5],alt:s[8]?0:ft(s[7]??s[13]),ground:s[8],gs:s[9]==null?undefined:s[9]*1.94384,
+  track:s[10],vr:s[11]==null?undefined:s[11]*196.85,cat:s[17],t:(s[3]||s[4])*1000,src:'OpenSky'};
+}
+
+async function poll(){
+ if(busy)return;busy=true;
+ for(const f of [...flights]){
+  let live=null,os=null,failed=false;
+  try{live=await fromLive(f)}catch{failed=true}
+  if(osOK)try{os=await fromOpenSky(f)}catch{}
+  if(os||live){
+   const d={...live,...os};
+   d.type=live?.type;d.roll=live?.roll;d.yaw=live?.yaw;
+   f.d=d;f.note='';
+   const p=[d.lat,d.lon];f.trail.push(p);
+   if(!f.marker){
+    f.marker=L.marker(p).addTo(map).on('click',()=>focus(f));
+    f.line=L.polyline([],{color:'#ff3b3b',weight:2}).addTo(map);
+    if(sel===f)map.setView(p,6);
+   }
+   f.marker.setLatLng(p).setIcon(icon(f)).bindTooltip(esc(f.who||f.cs));
+   f.line.setLatLngs(f.trail.slice(-500));
+   if(sel===f)map.panTo(p);
+  }else f.note=failed?'Data feed unreachable. Retrying.':f.d.lat?'Signal lost. Showing last known position.':'No signal yet. The flight may not be airborne or in receiver range.';
+  render();await sleep(1100);
+ }
+ busy=false;
+}
+
+const num=(v,u)=>v==null?'No data':Math.round(v).toLocaleString()+' '+u;
+const time=t=>new Date(t).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
+function timing(f){
+ const r=f.route,d=f.d;if(!r||d.lat==null)return'<p class="dim">Route unknown, so no time estimates.</p>';
+ const a=[r.origin.latitude,r.origin.longitude],b=[r.destination.latitude,r.destination.longitude],p=[d.lat,d.lon];
+ const flown=km(a,p),left=km(p,b),speed=(d.gs||0)*1.852;
+ const odd=flown+left>km(a,b)*1.3+150;
+ const moving=speed>250&&!d.ground;
+ const dep=f.dep||(moving&&d.t-(flown/speed*60+8)*60000);
+ const arr=moving&&d.t+(left/speed*60+8)*60000;
+ return`<div>${esc(r.origin.iata_code)} ${esc(r.origin.municipality)} to ${esc(r.destination.iata_code)} ${esc(r.destination.municipality)}</div>
+ ${odd?'<div class="dim">Position doesn’t match this route. Treat it with caution.</div>':''}
+ <progress value="${flown/(flown+left||1)}"></progress>
+ <dl><div><dt>Departed (est.)</dt><dd>${dep?time(dep):'No data'}</dd></div><div><dt>Arrives (est.)</dt><dd>${arr&&!odd?time(arr):'No data'}</dd></div></dl>`;
+}
+const horizon=roll=>`<svg class="hz" width="90" height="90" viewBox="-45 -45 90 90"><g transform="rotate(${-(roll||0)})"><rect x="-70" y="-70" width="140" height="70" fill="#14506e"/><rect x="-70" width="140" height="70" fill="#3a2a1c"/><path d="M-70 0H70" stroke="#fff"/></g><path d="M-28 0h18l10 7 10-7h18" fill="none" stroke="#ff3b3b" stroke-width="3"/></svg>`;
+
+function render(){
+ $('list').innerHTML=flights.map((f,i)=>{const d=f.d;return`<section class="card ${f===sel?'sel':''}">
+ <div class="top" data-i="${i}"><b>${esc(f.who||f.cs)}</b><button data-x="${i}" aria-label="Stop tracking">×</button></div>
+ <div class="dim">${esc(f.cs)} ${esc(d.type||'')} ${d.t?`${esc(d.src)}, seen ${Math.max(0,Math.round((Date.now()-d.t)/1000))}s ago`:''}</div>
+ ${f.note?`<p>${f.note}</p>`:''}${timing(f)}
+ <dl>${[['Altitude',num(d.alt,'ft')],['Ground speed',num(d.gs,'kt')],['Heading',num(d.track,'°')],['Vertical rate',num(d.vr,'ft/min')],['Roll',num(d.roll,'°')],['Yaw (nose heading)',num(d.yaw,'°')],['Pitch','Not broadcast'],['Status',d.ground?'On ground':d.t?'Airborne':'Unknown']].map(([k,v])=>`<div><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl>
+ ${d.roll==null?'':horizon(d.roll)}</section>`}).join('');
+}
+function focus(f){sel=f;if(f.d.lat!=null)map.setView([f.d.lat,f.d.lon],Math.max(map.getZoom(),6));render()}
+function save(){history.replaceState(null,'','#'+flights.map(f=>f.code+(f.who?':'+encodeURIComponent(f.who):'')).join(','))}
+$('list').onclick=e=>{
+ const x=e.target.dataset.x,i=e.target.closest('[data-i]')?.dataset.i;
+ if(x!=null){const[f]=flights.splice(x,1);f.marker?.remove();f.line?.remove();if(sel===f)sel=flights[0];save();render()}
+ else if(i!=null)focus(flights[i]);
+};
+$('add').onclick=()=>{add($('cs').value,$('who').value.trim());$('cs').value=$('who').value=''};
+$('cs').onkeydown=$('who').onkeydown=e=>{if(e.key==='Enter')$('add').onclick()};
+$('share').onclick=async()=>{try{await navigator.clipboard.writeText(location.href);$('msg').textContent='Link copied.'}catch{$('msg').textContent='Copy the link from the address bar.'}};
+
+(async()=>{
+ try{await get('os/ping');osOK=true}catch{}
+ $('msg').textContent=osOK?'OpenSky linked.':'Web mode: airplanes.live feed.';
+ for(const part of location.hash.slice(1).split(',').filter(Boolean)){
+  const[c,n]=part.split(':');let who='';try{who=decodeURIComponent(n||'')}catch{}
+  await add(c,who);
+ }
+ setInterval(poll,osOK?30000:10000);
+})();
+</script></body></html>
